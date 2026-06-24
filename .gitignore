@@ -1,0 +1,21 @@
+# Derived/cached data — regenerate with `python run.py` (re-fetchable, large)
+data/
+
+# Tooling & local environment (large, machine-specific)
+.tools/
+.claude/
+
+# Unrelated scratch artifact
+momentum_flashcards.html
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS
+.DS_Store

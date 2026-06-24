@@ -1,0 +1,331 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{figures/}{./}}
+
+\title{\textbf{An Honest Momentum Backtest}\\[2pt]
+\large How much edge survives once the future stops leaking into the past}
+\author{Abishek Mathews}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This project builds a systematic cross-sectional equity momentum
+strategy and subjects it to a deliberately \emph{honest} backtest. The value of
+the exercise is methodological rigor, not the size of any performance number: a
+modest-but-real net result is a success, and so is an honest null result. The
+headline deliverable is a ``controlled demolition'' that shows how much apparent
+edge survives each successive layer of honesty---proper point-in-time data,
+no-lookahead execution, realistic transaction costs, purged walk-forward
+validation, factor adjustment, and a multiple-testing correction. The naive
+equal-weighted long/short momentum strategy is found to have a
+\emph{significantly negative} factor-adjusted alpha, destroyed by momentum
+crashes through its short leg. A gradient-boosted-tree extension that learns
+across six features improves raw out-of-sample performance but produces alpha
+statistically indistinguishable from zero: an improvement explained by known
+factor exposures, not genuine skill. Conceptually this is the temporal cousin of
+my thesis, in which an apparent spatial predictive gain vanished once spatial
+autocorrelation was controlled; here the analogous trap is temporal leakage.
+\end{abstract}
+
+\section{Motivation: rigor over results}
+A backtest is the easiest thing in quantitative finance to fool yourself with.
+Survivorship bias, lookahead, zero-cost assumptions, k-fold cross-validation on
+time series, and quietly reporting only the best of many specifications each
+inflate performance in predictable directions. The cardinal rule of this project
+is therefore \emph{rigor over results}: never optimise for a flattering Sharpe
+ratio, and where a choice trades correctness for a better-looking metric, surface
+the tension rather than make it.
+
+The strategy under test is the classic 12--1 cross-sectional momentum signal of
+Jegadeesh and Titman~\cite{jt1993}: each month, rank stocks by their cumulative
+return over the prior twelve months \emph{skipping the most recent month} (to
+avoid short-term reversal), go long the top decile and short the bottom decile,
+equal-weighted and dollar-neutral. The single specification is pre-registered in
+a configuration file before any results are examined.
+
+\section{Data and the survivorship trap}
+Survivorship bias is the first and most damaging trap. The free price source
+(\texttt{yfinance}) only serves tickers that still trade today; building the
+universe from \emph{current} S\&P~500 membership and treating it as history
+would silently delete every delisted, bankrupt, or acquired firm and flatter
+returns.
+
+We instead reconstruct \textbf{point-in-time} membership (option~a). Starting
+from today's constituents we walk Wikipedia's dated change-log backwards: to
+recover membership as of date $d$ we undo every change after $d$. The function is
+strictly causal---membership at $d$ depends only on changes dated on or before
+$d$. This recovers $340$ names that have since left the index (e.g.\ Lehman
+Brothers exits 2008-08, Monsanto 2018, Yahoo 2017).
+
+Two limitations are documented rather than hidden. First, the change-log is
+incomplete for older events (Bear~Stearns' removal is not recorded), so
+membership is treated as reliable only from~2000. Second, and more important,
+\emph{the binding constraint is prices, not membership}: of $843$ ever-members,
+\texttt{yfinance} prices $581$ well, $55$ partially, and $207$ not at all. At the
+panel level $78.2\%$ of member-months are priced and $21.8\%$ are an unpriceable
+hole. Crucially, all $207$ fully-missing tickers are \emph{departed} members---the
+exact signature of survivorship---and the hole is worst in early history
+(Figure~\ref{fig:coverage}). The residual bias still flatters returns but far
+less than naive current-membership; a fully clean fix would require a paid
+point-in-time database such as CRSP.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{coverage_by_year.pdf}
+\caption{Fraction of point-in-time member-months for which adjusted prices are
+available. The shortfall is concentrated in departed names and in early history,
+the textbook survivorship signature. This is the irreducible residual bias of a
+free-data study, quantified rather than ignored.}
+\label{fig:coverage}
+\end{figure}
+
+Corrupt ticks on delisted/reused symbols (e.g.\ a stub priced
+$0.01 \to 170 \to 0.01$, implying a $+3{,}400{,}000\%$ month) are removed by a
+documented spike filter before any signal or return is computed: a month-end
+price at least $3\times$ both neighbours is nulled, with a hard cap on residual
+moves. This nulls $64$ values and leaves genuine permanent moves untouched.
+
+\section{Signal and execution}
+The momentum signal at month-end $t$ is
+\begin{equation}
+\text{signal}_t = \frac{P_{t-\text{skip}}}{P_{t-\text{skip}-\text{lookback}}} - 1,
+\qquad \text{lookback}=12,\ \text{skip}=1,
+\end{equation}
+computed from each stock's full price history, then masked to point-in-time
+membership and ranked cross-sectionally into deciles. Because row $t$ references
+only prices at $t-1$ and earlier, the contemporaneous month's return---which
+forms the signal---is excluded by construction.
+
+The backtest engine enforces the no-lookahead rule at the portfolio level: the
+return realised in month $m$ uses the weights formed at $m-1$,
+\begin{equation}
+r^{\text{strat}}_m = \sum_i W_{m-1,i}\, r_{m,i},
+\end{equation}
+i.e.\ \texttt{(W.shift(1) * R).sum()}. A mandatory unit test wires the weights to
+perfectly predict the \emph{same} month's returns; under same-bar leakage this
+yields an impossible Sharpe ($>8$), and the test asserts the engine instead
+applies last month's weights and shows no edge. A second test confirms a price
+spike in month $t$ leaves $\text{signal}_t$ unchanged but does move
+$\text{signal}_{t+1}$---the off-by-one guard.
+
+\section{Transaction costs}
+Round-trip cost is modelled as commission plus half-spread plus a market-impact
+allowance, bundled into a per-side rate. With one-way turnover
+$\tau_m = \tfrac12 \sum_i |W_{m,i}-W_{m-1,i}|$, the transacted notional is
+$2\tau_m$ and
+\begin{equation}
+r^{\text{net}}_m = r^{\text{gross}}_m - \frac{c_{\text{bps}}}{10^4}\, (2\tau_m).
+\end{equation}
+Performance is reported at every level $c_{\text{bps}} \in \{0,5,10,20\}$
+alongside turnover ($\approx 54\%$ one-way per month), never as a single
+zero-cost number.
+
+\section{Validation: purged walk-forward}
+Plain k-fold or random splits leak the future into the past and are forbidden.
+We use forward-only (train-before-test) folds with two safeguards from
+L\'opez~de~Prado~\cite{lopezdeprado2018}: \textbf{purging} drops training
+observations whose forward-return label realises inside the test window, and an
+\textbf{embargo} leaves a further gap at the boundary. A unit test asserts zero
+label overlap between train and test across all folds. For the fixed,
+pre-registered momentum signal nothing is estimated on the training data, so
+out-of-sample performance essentially equals in-sample; the splitter becomes
+genuinely load-bearing for the machine-learning extension (Section~\ref{sec:ml}),
+where labels are correlated through overlapping feature windows.
+
+\section{Factor adjustment}
+The real question is not whether the Sharpe is positive but whether anything
+survives after controlling for known factor exposure---above all momentum
+itself. We regress the dollar-neutral strategy's returns on the
+Fama--French~\cite{ff1993} three factors plus the momentum factor (UMD), with
+Newey--West (HAC) standard errors:
+\begin{equation}
+r^{\text{strat}}_t = \alpha + \beta_{\text{Mkt}}\,\text{MktRF}_t
++ \beta_{\text{SMB}}\,\text{SMB}_t + \beta_{\text{HML}}\,\text{HML}_t
++ \beta_{\text{MOM}}\,\text{MOM}_t + \varepsilon_t.
+\end{equation}
+The baseline loads overwhelmingly on momentum ($\beta_{\text{MOM}}=+1.41$,
+$t=29.6$, $R^2=0.81$) with a \emph{significantly negative} alpha of $-7.9\%$ per
+year ($t=-3.24$); see Figure~\ref{fig:loadings}. The naive equal-weighted
+implementation is thus significantly \emph{worse} than simply holding the
+well-constructed academic momentum factor.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{factor_loadings.pdf}
+\caption{Baseline factor loadings (net of 10\,bps), with $\pm 1$ standard-error
+bars. The strategy is overwhelmingly momentum beta; the intercept (alpha) is
+significantly negative.}
+\label{fig:loadings}
+\end{figure}
+
+\section{Multiple testing}
+Even a single Sharpe can look good by luck. We report the Probabilistic Sharpe
+Ratio and its deflated form~\cite{bailey2014}, which adjust for sample length,
+skew, kurtosis, and---if a search were run---the expected maximum Sharpe across
+trials. With one pre-registered specification the deflation is minimal and the
+PSR against zero is $0.20$: there is only a $20\%$ probability the true Sharpe
+even exceeds zero. The Harvey--Liu haircut~\cite{harvey2015} would apply
+identically had multiple specifications been scanned.
+
+\section{The controlled demolition}
+Table~\ref{tab:demolition} and Figures~\ref{fig:demolition}--\ref{fig:cumulative}
+collect the progression. Each honest layer leaves the naive strategy weaker, and
+it begins below water: the equal-weighted short leg is devastated by momentum
+crashes~\cite{daniel2016}---the worst months are 2009-03/04/05, 2002-11 and
+2020-11---with a Global-Financial-Crisis sub-period Sharpe of $-1.24$. Nothing
+survives. Under ``rigor over results'' this honest null/negative result is a
+successful outcome.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+Layer & Result & Notes \\
+\midrule
+1. Gross, in-sample        & Sharpe $-0.11$ & naive equal-wt L/S, zero cost \\
+2. Walk-forward OOS        & Sharpe $-0.14$ & purged + embargoed windows \\
+3. Net of costs (10\,bps)  & Sharpe $-0.19$ & $-7.8\%$/yr after turnover \\
+4. Factor-adjusted alpha   & $-7.9\%$/yr ($t=-3.24$) & vs FF3+MOM; $\beta_{\text{MOM}}=1.41$ \\
+5. Multiple-testing (PSR)  & $0.20$ & $P(\text{true Sharpe}>0)$ \\
+\bottomrule
+\end{tabular}
+\caption{The controlled demolition of the naive 12--1 long/short momentum
+strategy. Each layer of honesty is applied in turn.}
+\label{tab:demolition}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.49\textwidth}
+\centering
+\includegraphics[width=\textwidth]{demolition.pdf}
+\end{minipage}\hfill
+\begin{minipage}{0.49\textwidth}
+\centering
+\includegraphics[width=\textwidth]{regimes.pdf}
+\end{minipage}
+\caption{Left: the Sharpe ratio under successive honesty layers. Right:
+sub-period robustness, dominated by the Global-Financial-Crisis momentum crash.}
+\label{fig:demolition}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{cumulative.pdf}
+\caption{Cumulative growth of \$1 in the naive strategy, gross and net of costs
+(log scale). The drawdown through 2009 is the momentum crash.}
+\label{fig:cumulative}
+\end{figure}
+
+\section{Machine-learning extension}
+\label{sec:ml}
+Once the ranked-signal baseline was validated, the single signal was replaced by
+a gradient-boosted-tree model predicting next-month cross-sectional returns from
+six lagged, cross-sectionally normalised features: 12--1 and 6--1 momentum,
+short-term reversal, trailing volatility, a long-term-reversal value proxy, and
+log dollar-volume liquidity (the value proxy is price-based because free data
+lacks point-in-time fundamentals). Predictions are generated strictly
+out-of-sample through the purged, embargoed walk-forward splitter, ranked into
+deciles, and run through the \emph{same} engine and cost model.
+Hyperparameters are fixed a priori (no tuning), so there is no hidden in-sample
+optimisation, and the model is logged as a second pre-registered specification.%
+\footnote{The specification names XGBoost; this environment lacks the OpenMP
+runtime its macOS build requires, so scikit-learn's
+\texttt{HistGradientBoostingRegressor}---the same gradient-boosted-tree
+algorithm---is used. The methodology is identical.}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+Metric (2010--2026 OOS) & ML (GBT) & Naive baseline \\
+\midrule
+Gross Sharpe (OOS)        & $\mathbf{0.35}$ & $0.05$ \\
+Net 10\,bps Sharpe        & $\mathbf{0.16}$ & $0.05$ \\
+Net 10\,bps ann.\ return  & $+1.2\%$ & $-0.9\%$ \\
+Factor-adjusted alpha     & $+0.6\%$/yr ($t=0.27$) & --- \\
+PSR (net 10\,bps)         & $0.75$ & $0.58$ \\
+\bottomrule
+\end{tabular}
+\caption{Machine-learning model versus the naive baseline over the same
+out-of-sample window. The ML model wins on raw and net Sharpe, but its
+factor-adjusted alpha is statistically indistinguishable from zero.}
+\label{tab:ml}
+\end{table}
+
+The model is a genuine improvement on raw and net performance
+(Table~\ref{tab:ml}, Figure~\ref{fig:mlvsbase}), but the decisive layer is
+unforgiving: its factor-adjusted alpha is $+0.6\%$ per year with $t=0.27$,
+statistically indistinguishable from zero. SHAP attribution
+(Figure~\ref{fig:shap}) explains why and confirms economic plausibility: trailing
+volatility (low-volatility effect), long-term and short-term reversal rank
+\emph{above} the momentum features, and the model carries a \emph{negative}
+momentum beta ($-0.47$, $t=-5.2$). It has learned to tilt away from naive
+momentum and toward low-volatility and reversal, sidestepping the crashes that
+sank the baseline---but these are known premia, so no surviving alpha. The honest
+verdict is ``better, but no proven edge''.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{ml_vs_baseline.pdf}
+\caption{Cumulative net (10\,bps) growth of the ML model versus the naive
+momentum strategy over the identical out-of-sample window.}
+\label{fig:mlvsbase}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{shap_summary.png}
+\caption{SHAP summary for the gradient-boosted model. Volatility and reversal
+features dominate the momentum features; the model effectively tilts against
+naive momentum, consistent with its negative momentum beta.}
+\label{fig:shap}
+\end{figure}
+
+\section{Conclusion}
+Two strategies, one honest conclusion. Naive equal-weighted long/short momentum
+does not merely fail to beat its costs; it carries a significantly negative
+factor-adjusted alpha, wrecked by the short leg in momentum crashes. A
+multi-feature gradient-boosted model improves raw out-of-sample performance, but
+its gains are explained by low-volatility and reversal exposure rather than
+genuine alpha. The deliverable is not a profitable strategy but a defensible
+methodology: every number is reported next to the assumption that produced it,
+and the apparent edge is shown to dissolve under scrutiny---exactly as an
+apparent spatial signal dissolved once spatial autocorrelation was controlled in
+the analogous thesis work.
+
+\paragraph{Reproducibility.} The full pipeline runs from a clean checkout with a
+single command (\texttt{python run.py}); all random seeds are fixed and logged,
+all parameters live in one configuration file, downloads are cached, and a suite
+of $47$ tests---including the mandatory lookahead, cost, splitter, and
+no-leakage guards---must pass before any result is reported.
+
+\begin{thebibliography}{9}
+\bibitem{jt1993} N.~Jegadeesh and S.~Titman (1993). Returns to Buying Winners
+and Selling Losers. \emph{Journal of Finance} 48(1).
+\bibitem{ff1993} E.~Fama and K.~French (1993). Common Risk Factors in the Returns
+on Stocks and Bonds. \emph{Journal of Financial Economics} 33(1).
+\bibitem{daniel2016} K.~Daniel and T.~Moskowitz (2016). Momentum Crashes.
+\emph{Journal of Financial Economics} 122(2).
+\bibitem{bailey2014} D.~Bailey and M.~L\'opez~de~Prado (2014). The Deflated
+Sharpe Ratio. \emph{Journal of Portfolio Management} 40(5).
+\bibitem{harvey2015} C.~Harvey and Y.~Liu (2015). Backtesting.
+\emph{Journal of Portfolio Management} 42(1).
+\bibitem{lopezdeprado2018} M.~L\'opez~de~Prado (2018). \emph{Advances in
+Financial Machine Learning}. Wiley.
+\end{thebibliography}
+
+\end{document}

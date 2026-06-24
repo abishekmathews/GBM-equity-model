@@ -1,0 +1,31 @@
+[project]
+name = "honest-momentum-backtest"
+version = "0.1.0"
+description = "A deliberately honest cross-sectional equity momentum backtest."
+requires-python = ">=3.11"
+
+# Core dependencies. Exact versions are locked in requirements.txt (pip freeze)
+# for reproducibility; lower bounds here document intent.
+dependencies = [
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "statsmodels>=0.14",
+    "matplotlib>=3.7",
+    "pyyaml>=6.0",
+    "requests>=2.31",
+    "lxml>=4.9",
+    "yfinance>=0.2.40",
+    "pandas-datareader>=0.10",
+]
+
+[project.optional-dependencies]
+ml = ["xgboost>=2.0", "shap>=0.44", "scikit-learn>=1.3"]
+dev = ["pytest>=7.4"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["src"]

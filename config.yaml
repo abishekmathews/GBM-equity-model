@@ -1,0 +1,52 @@
+# Single source of truth for all parameters. No magic numbers in code.
+# The pre-registered specification lives here (multiple-testing discipline).
+
+seed: 42
+
+universe:
+  name: sp500
+  # Wikipedia is the free point-in-time membership source (option a).
+  source_url: "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+  # Membership reconstructed by walking the change-log backwards from today.
+  # The change-log thins out before ~2000, so we treat membership as reliable
+  # only from this date forward. Documented limitation, not a silent choice.
+  reliable_start: "2000-01-01"
+
+data_cleaning:
+  # A month-end price >= spike_ratio x BOTH neighbours (or <= 1/spike_ratio x
+  # both) is a reverting bad tick (corrupt yfinance data on delisted stubs,
+  # e.g. CBE/TIE showing +100000% months). Such prices are nulled so neither
+  # the signal nor the P&L sees them. Permanent moves are untouched.
+  spike_ratio: 3.0
+  # Safety net: after spike removal, null any price implying a monthly return
+  # above this (a large-cap S&P 500 name never legitimately does +400%/month).
+  hard_return_cap: 4.0
+
+signal:
+  lookback_months: 12   # 12-1 momentum: cumulative return t-12 .. t-1
+  skip_months: 1        # skip most recent month (short-term reversal)
+  n_buckets: 10         # deciles
+
+backtest:
+  rebalance: monthly
+  long_bucket: 10       # top decile (strongest momentum)
+  short_bucket: 1       # bottom decile (weakest momentum)
+  weighting: equal      # equal-weighted, dollar-neutral to start
+
+costs:
+  bps_per_side: [0, 5, 10, 20]
+
+validation:
+  scheme: walkforward   # never k-fold / random on time series
+  window: expanding      # expanding | rolling
+  initial_train_months: 60   # first fold trains on >= 5y before testing
+  test_size_months: 12       # each test window is 1 year
+  label_span_months: 1       # forward-return label spans 1 month
+  embargo_days: 5            # rounds up to >=1 month at monthly frequency
+
+factors:
+  model: ff3            # ff3 | ff5 ; momentum (MOM/UMD) always added
+
+paths:
+  raw: "data/raw"
+  processed: "data/processed"
